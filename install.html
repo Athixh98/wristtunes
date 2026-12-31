@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Watch App Installer</title>
+<style>
+:root{--bg:#f5f6f8;--fg:#14161a;--a:#1565c0}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#101215;--fg:#eceef2;--a:#64b5f6}}
+body{font:17px/1.5 system-ui,sans-serif;background:var(--bg);color:var(--fg);max-width:26rem;margin:auto;padding:1.5rem}
+input,button,progress{width:100%;margin:.5rem 0;font:inherit}
+button{padding:.8rem;border:0;border-radius:2rem;background:var(--a);color:var(--bg);font-weight:600}
+button:disabled{opacity:.4}
+</style></head><body>
+<h1>App Installer</h1>
+<p>Close any open app on the watch, then choose a .wp2app file.</p>
+<input type="file" id="file">
+<button id="go">Install on watch</button>
+<progress id="bar" max="1" value="0"></progress>
+<p style="display:flex;justify-content:space-between"><span id="pct">0%</span><span id="speed">0.0 KB/s</span></p>
+<p id="log" role="status"></p>
+<script>
+const $ = id => document.getElementById(id), say = t => $('log').textContent = t;
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const uuid16 = s => `0000${s}-0000-1000-8000-00805f9b34fb`;
+const shell = s => `77d4${s}-2fe2-2334-0d35-9ccd078f529c`;
+const data = s => `02f00000-0000-0000-0000-00000000${s}`;
+const IV = Uint8Array.from('5051525354555657606162636465665A'.match(/../g), h => parseInt(h, 16));
+const MSG = 0x90A5, PING = 0x90A7, EVENT = 0xB0A6;
+
+function crc32(b) {
+  let c = -1;
+  for (const x of b) { c ^= x; for (let i = 0; i < 8; i++) c = (c >>> 1) ^ (0xEDB88320 & -(c & 1)); }
+  return ~c >>> 0;
+}
+
+async function connect() {
+  const dev = await navigator.bluetooth.requestDevice({filters: [{namePrefix: 'CMF'}],
+    optionalServices: [uuid16('fff0'), shell('e67c'), data('ffe0')]});
+  const gatt = await dev.gatt.connect();
+  const chr = async (svc, id) => (await gatt.getPrimaryService(svc)).getCharacteristic(id);
+  const listen = async (c, fn) => {
+    c.addEventListener('characteristicvaluechanged', e => fn(new Uint8Array(e.target.value.buffer.slice(0))));
+    await c.startNotifications();
+  };
+  const w = {dev, replies: [], pongs: 0, events: [], answers: [], key: null, withResponse: false};
+  let buf = [], text = '', chain = Promise.resolve();
+  const open = async body => {
+    const b = new Uint8Array(await crypto.subtle.decrypt({name: 'AES-CBC', iv: IV}, w.key, body));
+    const d = b.slice(0, -4);
+    if (new DataView(b.buffer).getUint32(b.length - 4, true) !== crc32(d)) throw 0;
+    return d;
+  };
+  await listen(await chr(uuid16('fff0'), uuid16('fff1')), bytes => {
+    buf.push(...bytes);
+    for (;;) {
+      const i = buf.indexOf(0xF5);
+      if (i < 0) { buf = []; return; }
+      buf.splice(0, i);
+      const len = buf[1] << 8 | buf[2];
+      if (buf.length < 11 || buf.length < 11 + len) return;
+      const c2 = buf[9] << 8 | buf[10], body = new Uint8Array(buf.splice(0, 11 + len).slice(11));
+      chain = chain.then(async () => {
+        const d = await open(body);
+        if (c2 === (MSG | 0xA000)) w.replies.push(d[0]);
+        else if (c2 === (PING | 0xA000)) w.pongs++;
+        else if (c2 >= 0xB0A0 && c2 <= 0xB0A3) w.answers.push({c2, d});
+      }).catch(() => {}); // another host's frame
+    }
+  });
+  await listen(await chr(shell('e67c'), shell('ff02')), b => text += new TextDecoder().decode(b));
+  await listen(await chr(data('ffe0'), data('ffe2')), () => {}); // the shell stays silent without this
+  await sleep(600);
+  await (await chr(shell('e67c'), shell('ff01'))).writeValueWithResponse(new TextEncoder().encode('AT GETSECRET\r\n'));
+  let secret;
+  for (let i = 0; i < 120 && !(secret = text.match(/GETSECRET:([0-9a-f]{32}),OK/i)); i++) await sleep(50);
+  if (!secret) throw new Error('The watch did not answer. Reconnect and try again.');
+  w.key = await crypto.subtle.importKey('raw', Uint8Array.from(secret[1].match(/../g), h => parseInt(h, 16)), 'AES-CBC', false, ['encrypt', 'decrypt']);
+  const cmd = await chr(uuid16('fff0'), uuid16('fff2'));
+  w.write = async (c2, payload) => {
+    const plain = new Uint8Array(payload.length + 4);
+    plain.set(payload);
+    new DataView(plain.buffer).setUint32(payload.length, crc32(payload), true);
+    const body = new Uint8Array(await crypto.subtle.encrypt({name: 'AES-CBC', iv: IV}, w.key, plain));
+    const f = new Uint8Array(11 + body.length);
+    f.set([0xF5, body.length >> 8, body.length & 255, 255, 255, 0, 1, 0, 1, c2 >> 8, c2 & 255]);
+    f.set(body, 11);
+    await (w.withResponse ? cmd.writeValueWithResponse(f) : cmd.writeValueWithoutResponse(f));
+  };
+  return w;
+}
+
+const ERRORS = ['OK', 'bad request', 'storage error', 'wrong order', 'checksum error', 'busy', 'invalid app'];
+const u32 = n => [n & 255, n >>> 8 & 255, n >>> 16 & 255, n >>> 24 & 255];
+
+// one command to the watch; returns the reply without its status byte
+async function call(w, c2, payload, wait = 6000) {
+  w.answers.length = 0;
+  await w.write(c2, Uint8Array.from(payload));
+  for (const end = Date.now() + wait; Date.now() < end; await sleep(5)) {
+    const r = w.answers.find(a => a.c2 === (c2 | 0xA000));
+    if (!r) continue;
+    if (r.d[0] !== 0) throw new Error('The watch refused: ' + (ERRORS[r.d[0]] || 'code ' + r.d[0]));
+    return r.d.slice(1);
+  }
+  throw new Error('No reply from the watch.');
+}
+
+$('go').onclick = async () => {
+  const file = $('file').files[0];
+  if (!navigator.bluetooth) return say('This browser has no Web Bluetooth. Use Chrome on Android over https.');
+  if (!file) return say('Choose a .wp2app file first.');
+  let w, lock;
+  $('go').disabled = true;
+  try {
+    say('Pick your watch…');
+    w = await connect();
+    lock = await navigator.wakeLock?.request('screen').catch(() => null);
+    const data = new Uint8Array(await file.arrayBuffer());
+    const view = new DataView(data.buffer);
+    const text = (b, at) => new TextDecoder().decode(b.slice(at, at + 24)).split('\0')[0];
+    // apps only: a loader package or a damaged file is never sent
+    if (data.length < 64 || text(data.slice(0, 4), 0) !== 'WP2A' || data[6] !== 0 || view.getUint32(52, true) !== crc32(data.slice(0, 52)))
+      throw new Error('This is not a valid watch app file.');
+    const name = text(data, 8);
+    say('Checking the watch…');
+    let stub;
+    try { stub = await call(w, 0x90A0, [0xFE], 3000); }
+    catch (e) { w.withResponse = true; stub = await call(w, 0x90A0, [0xFE]); }
+    if (stub[5] === 2) throw new Error('This page supports the Watch Pro 2 only.');
+    const version = new DataView(stub.buffer, stub.byteOffset).getUint32(0, true);
+    const count = version >= 29 ? 24 : version >= 8 ? 16 : 8;
+    let same = -1, free = -1;
+    for (let slot = 0; slot < count && same < 0; slot++) {
+      const h = await call(w, 0x90A0, [slot]);
+      if (!h.length) { if (free < 0) free = slot; }
+      else if (text(h, 8) === name) same = slot; // update in place
+    }
+    const slot = same >= 0 ? same : free;
+    if (slot < 0) throw new Error('No free app slot on the watch.');
+    say(`${same >= 0 ? 'Updating' : 'Installing'} ${name}…`);
+    await call(w, 0x90A1, [slot, ...u32(data.length), ...u32(crc32(data))], 15000);
+    const start = performance.now();
+    for (let at = 0; at < data.length; at += 128) {
+      const part = data.slice(at, at + 128);
+      await call(w, 0x90A2, [...u32(at), ...part]);
+      const done = at + part.length, p = done / data.length;
+      $('bar').value = p;
+      $('pct').textContent = Math.floor(p * 100) + '%';
+      $('speed').textContent = (done / (performance.now() - start)).toFixed(1) + ' KB/s';
+    }
+    await call(w, 0x90A3, [0], 15000);
+    say(name + ' is installed.');
+  } catch (e) {
+    say(e.message || String(e));
+  } finally {
+    lock?.release();
+    w?.dev.gatt.disconnect();
+    $('go').disabled = false;
+  }
+};
+</script></body></html>

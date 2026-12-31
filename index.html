@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Wrist Tunes Sender</title>
+<style>
+:root{--bg:#f5f6f8;--fg:#14161a;--a:#1565c0}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#101215;--fg:#eceef2;--a:#64b5f6}}
+body{font:17px/1.5 system-ui,sans-serif;background:var(--bg);color:var(--fg);max-width:26rem;margin:auto;padding:1.5rem}
+input,button,progress{width:100%;margin:.5rem 0;font:inherit}
+button{padding:.8rem;border:0;border-radius:2rem;background:var(--a);color:var(--bg);font-weight:600}
+button:disabled{opacity:.4}
+</style></head><body>
+<h1>Wrist Tunes</h1>
+<p>Open the app on the watch, close Nothing X, then choose your songs.</p>
+<input type="file" id="file" accept="audio/*" multiple>
+<button id="go">Send to watch</button>
+<progress id="bar" max="1" value="0"></progress>
+<p id="stat" style="display:flex;justify-content:space-between"><span id="pct">0%</span><span id="speed">0.0 KB/s</span></p>
+<p id="log" role="status"></p>
+<script>
+const $ = id => document.getElementById(id), say = t => $('log').textContent = t;
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const uuid16 = s => `0000${s}-0000-1000-8000-00805f9b34fb`;
+const shell = s => `77d4${s}-2fe2-2334-0d35-9ccd078f529c`;
+const data = s => `02f00000-0000-0000-0000-00000000${s}`;
+const IV = Uint8Array.from('5051525354555657606162636465665A'.match(/../g), h => parseInt(h, 16));
+const MSG = 0x90A5, PING = 0x90A7, EVENT = 0xB0A6;
+
+function crc32(b) {
+  let c = -1;
+  for (const x of b) { c ^= x; for (let i = 0; i < 8; i++) c = (c >>> 1) ^ (0xEDB88320 & -(c & 1)); }
+  return ~c >>> 0;
+}
+
+// speaker-friendly 16 kHz mono, then IMA ADPCM
+async function load(file) {
+  const ac = new AudioContext();
+  const song = await ac.decodeAudioData(await file.arrayBuffer());
+  ac.close();
+  const off = new OfflineAudioContext(1, Math.ceil(song.duration * 16000), 16000);
+  const src = off.createBufferSource();
+  src.buffer = song;
+  let node = src;
+  for (const [type, frequency, gain] of [['highpass', 160, 0], ['peaking', 420, 6], ['peaking', 900, -5], ['highshelf', 2800, -4]]) {
+    const f = new BiquadFilterNode(off, {type, frequency, gain});
+    node.connect(f); node = f;
+  }
+  const comp = new DynamicsCompressorNode(off, {threshold: -24, ratio: 2.5});
+  node.connect(comp).connect(off.destination);
+  src.start();
+  const x = (await off.startRendering()).getChannelData(0);
+  let peak = 0;
+  for (const v of x) peak = Math.max(peak, Math.abs(v));
+  const k = peak ? 0.5 * 32767 / peak : 0; // above half scale the speaker's protection cuts in
+  return Int16Array.from(x, v => v * k);
+}
+
+const STEPS = [7,8,9,10,11,12,13,14,16,17,19,21,23,25,28,31,34,37,41,45,50,55,60,66,73,80,88,97,107,118,130,143,157,173,190,209,230,253,279,307,337,371,408,449,494,544,598,658,724,796,876,963,1060,1166,1282,1411,1552,1707,1878,2066,2272,2499,2749,3024,3327,3660,4026,4428,4871,5358,5894,6484,7132,7845,8630,9493,10442,11487,12635,13899,15289,16818,18500,20350,22385,24623,27086,29794,32767];
+function encode(pcm) {
+  let p = 0, idx = 0;
+  const out = [];
+  for (let at = 0, seq = 0; at < pcm.length; at += 244, seq++) {
+    const m = new Uint8Array(128);
+    m.set([100, seq & 255, seq >> 8, p & 255, (p >> 8) & 255, idx]); // 'd', seq, state
+    for (let n = 0; n < 244; n++) {
+      const step = STEPS[idx];
+      let d = (pcm[at + n] || 0) - p, code = d < 0 ? 8 : 0, s = step, diff = step >> 3;
+      d = Math.abs(d);
+      for (const bit of [4, 2, 1]) { if (d >= s) { code |= bit; d -= s; diff += s; } s >>= 1; }
+      p = Math.max(-32768, Math.min(32767, p + (code & 8 ? -diff : diff)));
+      idx = Math.max(0, Math.min(88, idx + [-1,-1,-1,-1,2,4,6,8][code & 7]));
+      m[6 + (n >> 1)] |= code << (n & 1) * 4;
+    }
+    out.push(m);
+  }
+  return out;
+}
+
+async function connect() {
+  const dev = await navigator.bluetooth.requestDevice({filters: [{namePrefix: 'CMF'}],
+    optionalServices: [uuid16('fff0'), shell('e67c'), data('ffe0')]});
+  const gatt = await dev.gatt.connect();
+  const chr = async (svc, id) => (await gatt.getPrimaryService(svc)).getCharacteristic(id);
+  const listen = async (c, fn) => {
+    c.addEventListener('characteristicvaluechanged', e => fn(new Uint8Array(e.target.value.buffer.slice(0))));
+    await c.startNotifications();
+  };
+  const w = {dev, replies: [], pongs: 0, events: [], key: null, withResponse: false};
+  let buf = [], text = '', chain = Promise.resolve();
+  const open = async body => {
+    const b = new Uint8Array(await crypto.subtle.decrypt({name: 'AES-CBC', iv: IV}, w.key, body));
+    const d = b.slice(0, -4);
+    if (new DataView(b.buffer).getUint32(b.length - 4, true) !== crc32(d)) throw 0;
+    return d;
+  };
+  await listen(await chr(uuid16('fff0'), uuid16('fff1')), bytes => {
+    buf.push(...bytes);
+    for (;;) {
+      const i = buf.indexOf(0xF5);
+      if (i < 0) { buf = []; return; }
+      buf.splice(0, i);
+      const len = buf[1] << 8 | buf[2];
+      if (buf.length < 11 || buf.length < 11 + len) return;
+      const c2 = buf[9] << 8 | buf[10], body = new Uint8Array(buf.splice(0, 11 + len).slice(11));
+      chain = chain.then(async () => {
+        const d = await open(body);
+        if (c2 === (MSG | 0xA000)) w.replies.push(d[0]);
+        else if (c2 === (PING | 0xA000)) w.pongs++;
+        else if (c2 === EVENT) w.events.push(d.slice(2));
+      }).catch(() => {}); // another host's frame
+    }
+  });
+  await listen(await chr(shell('e67c'), shell('ff02')), b => text += new TextDecoder().decode(b));
+  await listen(await chr(data('ffe0'), data('ffe2')), () => {}); // the shell stays silent without this
+  await sleep(600);
+  await (await chr(shell('e67c'), shell('ff01'))).writeValueWithResponse(new TextEncoder().encode('AT GETSECRET\r\n'));
+  let secret;
+  for (let i = 0; i < 120 && !(secret = text.match(/GETSECRET:([0-9a-f]{32}),OK/i)); i++) await sleep(50);
+  if (!secret) throw new Error('The watch did not answer. Reconnect and try again.');
+  w.key = await crypto.subtle.importKey('raw', Uint8Array.from(secret[1].match(/../g), h => parseInt(h, 16)), 'AES-CBC', false, ['encrypt', 'decrypt']);
+  const cmd = await chr(uuid16('fff0'), uuid16('fff2'));
+  w.write = async (c2, payload) => {
+    const plain = new Uint8Array(payload.length + 4);
+    plain.set(payload);
+    new DataView(plain.buffer).setUint32(payload.length, crc32(payload), true);
+    const body = new Uint8Array(await crypto.subtle.encrypt({name: 'AES-CBC', iv: IV}, w.key, plain));
+    const f = new Uint8Array(11 + body.length);
+    f.set([0xF5, body.length >> 8, body.length & 255, 255, 255, 0, 1, 0, 1, c2 >> 8, c2 & 255]);
+    f.set(body, 11);
+    await (w.withResponse ? cmd.writeValueWithResponse(f) : cmd.writeValueWithoutResponse(f));
+  };
+  return w;
+}
+
+async function send(w, msgs, progress) {
+  const retry = [], flight = [];
+  let next = 0, done = 0, fails = 0;
+  while (done < msgs.length) {
+    // never run more than 60 blocks past the oldest unaccepted one: the app holds 64
+    const oldest = Math.min(next, ...retry, ...flight);
+    while (flight.length < 4 && (retry.length || (next < msgs.length && next - oldest < 60))) {
+      const k = retry.length ? retry.shift() : next++;
+      await w.write(MSG, [255, ...msgs[k]]);
+      flight.push(k);
+    }
+    for (let i = 0; i < 300 && !w.replies.length; i++) await sleep(10);
+    if (!w.replies.length) { // frames lost, or too long for a write without response
+      if (++fails > 5) throw new Error('No reply from the watch.');
+      w.withResponse = true;
+      retry.push(...flight.splice(0));
+      await sleep(500);
+      w.replies.length = 0;
+      continue;
+    }
+    const status = w.replies.shift(), k = flight.shift();
+    if (status === 0) { done++; fails = 0; progress(done / msgs.length); continue; }
+    if (status === 7) throw new Error('Open Wrist Tunes on the watch first.');
+    if (status !== 8 && status !== 9) throw new Error('The watch refused the data (code ' + status + ').');
+    retry.push(k);
+    await sleep(40);
+  }
+}
+
+$('go').onclick = async () => {
+  const files = [...$('file').files];
+  if (!navigator.bluetooth) return say('This browser has no Web Bluetooth. Use Chrome on Android over https.');
+  if (!files.length) return say('Choose a song first.');
+  let w, lock;
+  $('go').disabled = true;
+  try {
+    say('Pick your watch…');
+    w = await connect(); // first, while the tap still counts as a user gesture
+    lock = await navigator.wakeLock?.request('screen').catch(() => null);
+    await w.write(PING, [0]);
+    for (const [at, file] of files.entries()) {
+      const label = `Song ${at + 1} of ${files.length}`;
+      say(label + ': converting…');
+      const msgs = encode(await load(file)), n = msgs.length;
+      if (!n || n > 65535) throw new Error(file.name + ': the song must be under about 16 minutes.');
+      const title = file.name.replace(/\.[^.]*$/, '').replace(/[^ -~]/g, '').slice(0, 22) || 'song';
+      const show = (p, kbs) => {
+        $('bar').value = p;
+        $('pct').textContent = Math.floor(p * 100) + '%';
+        $('speed').textContent = kbs.toFixed(1) + ' KB/s';
+      };
+      show(0, 0);
+      w.events.length = 0;
+      await send(w, [[110, n & 255, n >> 8, ...new TextEncoder().encode(title)]], () => {});
+      say(`${label}: sending ${title} (${Math.round(n * 125 / 1000)} KB)`);
+      const start = performance.now();
+      // bytes per millisecond equals KB per second
+      await send(w, msgs, p => show(p, p * n * 125 / (performance.now() - start)));
+      for (let i = 0; i < 80 && !w.events.length; i++) { await w.write(PING, [0]); await sleep(250); }
+      const r = w.events.shift();
+      if (!r || r[0] !== 68) throw new Error('The watch did not confirm ' + title + '. Check the app.');
+    }
+    say('Done. All songs are on the watch.');
+  } catch (e) {
+    say(e.message || String(e));
+  } finally {
+    lock?.release();
+    w?.dev.gatt.disconnect();
+    $('go').disabled = false;
+  }
+};
+</script></body></html>
